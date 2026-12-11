@@ -1,19 +1,26 @@
 name: Windows Kurulum Olustur
+
 on:
   workflow_dispatch:
+
 jobs:
   win:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+
+      - uses: flutter-actions/flutter-action@v2
         with:
           channel: stable
-      - name: Windows surumu (dosyadan yedek yukleme dahil)
+          cache: true
+
+      - name: 1) Windows surumu (dosyadan yukleme + YAZDIRMA)
         id: wfull
         continue-on-error: true
         shell: bash
         run: |
+          cd "$GITHUB_WORKSPACE"
+          rm -rf build_win
           flutter create --platforms=windows --org com.benim --project-name dosya_programi build_win
           cp pubspec_win.yaml build_win/pubspec.yaml
           rm -rf build_win/lib build_win/assets
@@ -27,10 +34,34 @@ jobs:
           cd build_win
           flutter pub get
           flutter build windows --release
-      - name: Temel Windows surumu (yukaridaki derlenmezse)
+
+      - name: 2) Windows surumu, yazdirmasiz (1 derlenmezse)
+        id: wfull2
         if: steps.wfull.outcome != 'success'
+        continue-on-error: true
         shell: bash
         run: |
+          cd "$GITHUB_WORKSPACE"
+          rm -rf build_win
+          flutter create --platforms=windows --org com.benim --project-name dosya_programi build_win
+          cp pubspec_win2.yaml build_win/pubspec.yaml
+          rm -rf build_win/lib build_win/assets
+          cp -r lib build_win/lib
+          cp native_win2/native.dart build_win/lib/native.dart
+          cp -r assets build_win/assets
+          cp windows_icon/app_icon.ico build_win/windows/runner/resources/app_icon.ico
+          sed -i 's/set(BINARY_NAME "dosya_programi")/set(BINARY_NAME "IsTakip")/' build_win/windows/CMakeLists.txt
+          sed -i 's/L"dosya_programi"/L"Is Takip"/' build_win/windows/runner/main.cpp
+          sed -i 's/SW_SHOWNORMAL/SW_SHOWMAXIMIZED/' build_win/windows/runner/win32_window.cpp
+          cd build_win
+          flutter pub get
+          flutter build windows --release
+
+      - name: 3) Temel Windows surumu (ikisi de derlenmezse)
+        if: steps.wfull.outcome != 'success' && steps.wfull2.outcome != 'success'
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE"
           rm -rf build_win
           flutter create --platforms=windows --org com.benim --project-name dosya_programi build_win
           cp pubspec.yaml build_win/pubspec.yaml
@@ -44,6 +75,7 @@ jobs:
           cd build_win
           flutter pub get
           flutter build windows --release
+
       - name: Paketle (internetsiz bilgisayar icin gerekli DLL'lerle)
         shell: pwsh
         run: |
@@ -53,12 +85,17 @@ jobs:
           }
           New-Item -ItemType Directory -Force cikti | Out-Null
           Compress-Archive -Path "$rel/*" -DestinationPath cikti/IsTakip-Windows-Tasinabilir.zip
+          if ("${{ steps.wfull.outcome }}" -eq "success") { Add-Content $env:GITHUB_STEP_SUMMARY "### Windows surumu derlendi (dosyadan yukleme ve YAZDIRMA var)" }
+          elseif ("${{ steps.wfull2.outcome }}" -eq "success") { Add-Content $env:GITHUB_STEP_SUMMARY "### Windows surumu derlendi ama YAZDIRMA YOK (yazdirma paketi derlenemedi)" }
+          else { Add-Content $env:GITHUB_STEP_SUMMARY "### TEMEL Windows surumu derlendi (yazdirma ve dosyadan yukleme YOK)" }
+
       - name: Kurulum programi olustur (Inno Setup)
         continue-on-error: true
         shell: pwsh
         run: |
           choco install innosetup -y --no-progress
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DSrcDir=$PWD\build_win\build\windows\x64\runner\Release" "/O$PWD\cikti" installer\is_takip.iss
+
       - uses: actions/upload-artifact@v4
         with:
           name: windows-kurulum
