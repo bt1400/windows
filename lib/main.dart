@@ -1484,6 +1484,14 @@ class _ExportState extends State<_ExportSheet> {
         } else {
           await whatsapp(context, ph, txt);
         }
+      } else if (t == 'print' || t == 'printd') {
+        if (!Nat.print) {
+          if (mounted) msg(context, 'Bu sürümde yazdırma yok (temel sürüm). PDF olarak kaydedip yazdırabilirsiniz.');
+        } else {
+          final bytes = await toPdf(r);
+          final ok = t == 'printd' ? await Nat.printDirect(bytes, slug) : await Nat.printPdf(bytes, slug);
+          if (!ok && mounted) msg(context, t == 'printd' ? 'Direkt yazdırılamadı (yazıcı bulunamadı?). "Yazıcıya yazdır" ile deneyin.' : 'Yazdırma iptal edildi veya başlatılamadı.');
+        }
       } else {
         await Clipboard.setData(ClipboardData(text: toText(r)));
         if (mounted) msg(context, 'Rapor metni panoya kopyalandı.');
@@ -1534,6 +1542,9 @@ class _ExportState extends State<_ExportSheet> {
             const SizedBox(height: 6),
             if (busy) const LinearProgressIndicator(),
             ListTile(leading: const Icon(Icons.picture_as_pdf, color: red), title: const Text('PDF olarak paylaş / kaydet'), onTap: busy ? null : () => _go('pdf')),
+            ListTile(leading: const Icon(Icons.print), title: const Text('Yazıcıya yazdır'), subtitle: const Text('Yazıcıyı seçip yazdırır', style: TextStyle(fontSize: 12)), onTap: busy ? null : () => _go('print')),
+            if (Platform.isWindows || Platform.isMacOS || Platform.isLinux)
+              ListTile(leading: const Icon(Icons.print_outlined, color: green), title: const Text('Varsayılan yazıcıya direkt yazdır'), subtitle: const Text('Pencere açmadan hemen yazdırır', style: TextStyle(fontSize: 12)), onTap: busy ? null : () => _go('printd')),
             ListTile(leading: const Icon(Icons.table_chart, color: green), title: const Text('Excel (.xlsx) olarak paylaş / kaydet'), onTap: busy ? null : () => _go('xlsx')),
             ListTile(leading: const Icon(Icons.chat, color: Color(0xFF25D366)), title: const Text('WhatsApp\'a metin olarak gönder'), onTap: busy ? null : () => _go('wa')),
             ListTile(leading: const Icon(Icons.copy), title: const Text('Metin olarak kopyala'), onTap: busy ? null : () => _go('txt')),
@@ -2688,7 +2699,7 @@ class OzetTab extends StatelessWidget {
         final ms = S.makinaStat(m).where((s) => s.active).toList();
         final borclu = (S.cust.values.where((s) => s.kalan > 0.5).toList()..sort((a, b) => b.kalan.compareTo(a.kalan))).take(5).toList();
         return Scaffold(
-          appBar: AppBar(title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [const Text('Özet ve Analiz'), Text('Sürüm 14 · 2.3.0+13 · ${Nat.ad}', style: const TextStyle(fontSize: 10.5, color: Colors.white70, fontWeight: FontWeight.w400))]), actions: [
+          appBar: AppBar(title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [const Text('Özet ve Analiz'), Text('Sürüm 15 · 2.4.0+14 · ${Nat.ad}', style: const TextStyle(fontSize: 10.5, color: Colors.white70, fontWeight: FontWeight.w400))]), actions: [
             const AyDrop(),
             PopupMenuButton<String>(
               onSelected: (v) => _menu(c, v),
@@ -5171,6 +5182,13 @@ void tahsilatMenu(BuildContext c, R r) => showModalBottomSheet(
                   }
                 }),
             ListTile(
+                leading: const Icon(Icons.print),
+                title: const Text('Makbuzu yazdır'),
+                onTap: () {
+                  Navigator.pop(x);
+                  yazdir(c, repMakbuz(r), 'makbuz_${todayIso()}');
+                }),
+            ListTile(
                 leading: const Icon(Icons.chat, color: Color(0xFF25D366)),
                 title: const Text('WhatsApp ile bildir'),
                 onTap: () {
@@ -5226,12 +5244,8 @@ Future<void> teklifHazirla(BuildContext c) async {
       foot: [kdv > 0 ? 'GENEL TOPLAM (KDV dahil)' : 'TOPLAM', '', '', top],
       money: {2, 3},
       extra: [if ((r['not'] ?? '').isNotEmpty) Rep('Notlar', ['Notlar / şartlar'], [[r['not']!]], sub: 'Teklif şartları')]);
-  try {
-    final pth = await shareBytes(await toPdf(rep), 'teklif_${todayIso()}.pdf');
-    if (pth != null && c.mounted) msg(c, 'İndirilenler klasörüne kaydedildi: $pth');
-  } catch (e) {
-    if (c.mounted) msg(c, 'Hata: $e');
-  }
+  if (!c.mounted) return;
+  await pdfCikti(c, rep, 'teklif_${todayIso()}');
 }
 
 // ---------------- Aylık yönetim özeti ----------------
@@ -5319,4 +5333,42 @@ Future<void> bildirimleriPlanla() async {
     l.add(NotifItem(1000 + i, fut[i][0] as DateTime, fut[i][1] as String, fut[i][2] as String));
   }
   await Nat.reschedule(l);
+}
+
+
+// ============================ YAZDIRMA ============================
+Future<void> yazdir(BuildContext c, Rep r, String slug) async {
+  if (!Nat.print) {
+    if (c.mounted) msg(c, 'Bu sürümde yazdırma yok (temel sürüm). PDF olarak kaydedip yazdırabilirsiniz.');
+    return;
+  }
+  try {
+    final ok = await Nat.printPdf(await toPdf(r), slug);
+    if (!ok && c.mounted) msg(c, 'Yazdırma iptal edildi veya başlatılamadı.');
+  } catch (e) {
+    if (c.mounted) msg(c, 'Hata: $e');
+  }
+}
+
+// PDF olarak kaydet/paylaş ya da yazdır seçimi
+Future<void> pdfCikti(BuildContext c, Rep rep, String slug) async {
+  final secim = await showModalBottomSheet<String>(
+      context: c,
+      builder: (x) => SafeArea(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              ListTile(leading: const Icon(Icons.picture_as_pdf, color: red), title: const Text('PDF olarak kaydet / paylaş'), onTap: () => Navigator.pop(x, 'pdf')),
+              ListTile(leading: const Icon(Icons.print), title: const Text('Yazıcıya yazdır'), onTap: () => Navigator.pop(x, 'print')),
+            ]),
+          ));
+  if (secim == null) return;
+  if (secim == 'print') {
+    if (c.mounted) await yazdir(c, rep, slug);
+    return;
+  }
+  try {
+    final pth = await shareBytes(await toPdf(rep), '$slug.pdf');
+    if (pth != null && c.mounted) msg(c, 'İndirilenler klasörüne kaydedildi: $pth');
+  } catch (e) {
+    if (c.mounted) msg(c, 'Hata: $e');
+  }
 }
