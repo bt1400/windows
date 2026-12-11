@@ -88,7 +88,9 @@ String nowHm() {
 
 String todayIso() => DateTime.now().toIso8601String().substring(0, 10);
 int mon(R r) => int.tryParse((r['tarih'] ?? '').length >= 7 ? r['tarih']!.substring(5, 7) : '') ?? 0;
-double borc(R r) => qty(r['miktar'] ?? '') * toD(r['ucret']);
+double borcNet(R r) => qty(r['miktar'] ?? '') * toD(r['ucret']); // KDV hariç
+double kdvTutar(R r) => r['kdv'] == '1' ? borcNet(r) * toD(r['kdv_oran']) / 100 : 0; // KDV tutarı
+double borc(R r) => borcNet(r) + kdvTutar(r); // müşterinin ödeyeceği (KDV varsa dahil)
 double sum(Iterable<R> l, double Function(R) f) => l.fold(0.0, (a, r) => a + f(r));
 int cmpDate(R a, R b) => (a['tarih'] ?? '').compareTo(b['tarih'] ?? '');
 int daysSince(String? iso) {
@@ -215,13 +217,13 @@ class Store extends ChangeNotifier {
   // Her işin gerçek kazancı: iş tutarı - yakıt payı - bakım payı - genel gider payı
   Map<String, JobProfit> get profit {
     if (_pf != null) return _pf!;
-    final jobs = isler.where((r) => borc(r) > 0 && (r['tarih'] ?? '').length >= 7).toList();
+    final jobs = isler.where((r) => borcNet(r) > 0 && (r['tarih'] ?? '').length >= 7).toList();
     final mm = <String, double>{}, mo = <String, double>{};
     for (final r in jobs) {
       final ay = r['tarih']!.substring(0, 7);
       final k = '${norm(r['makina'] ?? '')}|$ay';
-      mm[k] = (mm[k] ?? 0) + borc(r);
-      mo[ay] = (mo[ay] ?? 0) + borc(r);
+      mm[k] = (mm[k] ?? 0) + borcNet(r);
+      mo[ay] = (mo[ay] ?? 0) + borcNet(r);
     }
     final fuel = <String, double>{}, bak = <String, double>{}, gen = <String, double>{};
     for (final r in mazot) {
@@ -247,7 +249,7 @@ class Store extends ChangeNotifier {
     for (final r in jobs) {
       final ay = r['tarih']!.substring(0, 7);
       final k = '${norm(r['makina'] ?? '')}|$ay';
-      final b = borc(r);
+      final b = borcNet(r);
       final sh = (mm[k] ?? 0) > 0 ? b / mm[k]! : 0.0;
       final gs = (mo[ay] ?? 0) > 0 ? b / mo[ay]! : 0.0;
       out[r['id'] ?? ''] = JobProfit(b, (fuel[k] ?? 0) * sh, (bak[k] ?? 0) * sh, (gen[ay] ?? 0) * gs);
@@ -620,7 +622,7 @@ class _HomeState extends State<Home> {
     goTab = (v) => setState(() => i = v);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final due = S.bakimDurum.where((b) => b.durum == 'gec').toList();
-      final gec = S.gecAlacak, ck = S.cekUyari, bl = S.belgeUyari, sg = S.sozGelen;
+      final gec = S.gecAlacak, ck = <R>[], bl = S.belgeUyari, sg = S.sozGelen;
       if ((due.isNotEmpty || gec.isNotEmpty || ck.isNotEmpty || bl.isNotEmpty || sg.isNotEmpty) && mounted) {
         Widget h(String t) => Padding(padding: const EdgeInsets.only(top: 10, bottom: 2), child: Text(t, style: const TextStyle(fontWeight: FontWeight.w700)));
         showDialog(
@@ -679,7 +681,7 @@ class _HomeState extends State<Home> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-        body: IndexedStack(index: i, children: [const OzetTab(), IslerTab(), MazotTab(), const MusteriTab(), const MakinaTab(), BakimTab(), GiderTab(), const PuantajTab(), const CekTab()]),
+        body: IndexedStack(index: i, children: [const OzetTab(), IslerTab(), MazotTab(), const MusteriTab(), const MakinaTab(), BakimTab(), GiderTab(), const PuantajTab()]),
         bottomNavigationBar: ListenableBuilder(
           listenable: S,
           builder: (c, _) {
@@ -693,7 +695,6 @@ class _HomeState extends State<Home> {
               [Icons.build_circle_outlined, Icons.build_circle, 'Bakım', n],
               [Icons.payments_outlined, Icons.payments, 'Gider', 0],
               [Icons.event_available_outlined, Icons.event_available, 'Puantaj', 0],
-              [Icons.request_page_outlined, Icons.request_page, 'Çek', S.cekUyari.length],
             ];
             return Material(
               color: cardC(context),
@@ -931,6 +932,7 @@ class _FormState extends State<_FormSheet> {
     super.initState();
     for (final f in widget.fl) {
       var v = widget.init[f.k] ?? '';
+      if (f.k == 'kdv_oran' && v.isEmpty) v = S.ayar['kdv_oran'] ?? '20';
       if (f.t == 'd') v = dshow(v.isEmpty ? todayIso() : v);
       if (f.t == 's' && v.isEmpty) v = f.opts.first.split('=').first;
       ctl[f.k] = TextEditingController(text: v);
@@ -965,6 +967,15 @@ class _FormState extends State<_FormSheet> {
 
   Widget _field(Fld f) {
     final c = ctl[f.k]!;
+    if (f.t == 'b') {
+      return CheckboxListTile(
+        contentPadding: EdgeInsets.zero,
+        controlAffinity: ListTileControlAffinity.leading,
+        title: Text(f.l),
+        value: c.text == '1',
+        onChanged: (v) => setState(() => c.text = v == true ? '1' : ''),
+      );
+    }
     if (f.t == 's') {
       return DropdownButtonFormField<String>(
         initialValue: c.text,
@@ -1064,6 +1075,7 @@ class _FormState extends State<_FormSheet> {
 Future<void> editRec(BuildContext c, List<R> list, String title, List<Fld> fl, {R? rec, R? defaults}) async {
   final res = await showForm(c, rec == null ? 'Yeni $title' : '$title düzenle', fl, rec ?? defaults ?? {}, canDelete: rec != null);
   if (res == null) return;
+  if (res['kdv'] == '1' && (res['kdv_oran'] ?? '').isNotEmpty) S.ayar['kdv_oran'] = res['kdv_oran']!;
   if (res['_del'] == '1') {
     final idx = rec == null ? -1 : list.indexOf(rec);
     final msgr = ScaffoldMessenger.of(c);
@@ -1103,6 +1115,8 @@ List<Fld> isFl() => [
       Fld('operator', 'Operatör (ops.)', 'p', opNames(), true),
       const Fld('miktar', 'Saat (örn. 02:30) veya sefer sayısı'),
       const Fld('ucret', 'Birim ücret (₺)', 'n'),
+      const Fld('kdv', 'KDV ekle (tutara eklenir)', 'b'),
+      const Fld('kdv_oran', 'KDV oranı (%)', 'n'),
       const Fld('alinan', 'Alınan (₺)', 'n'),
       const Fld('santiye', 'Şantiye / adres (ops.)'),
       const Fld('malzeme', 'Malzeme (ops.)', 'p', ['Toprak', 'Moloz', 'Kum', 'Mil', 'Taş', 'Hafriyat', 'Asfalt', 'Diğer']),
@@ -1634,13 +1648,13 @@ Rep repEkstre(String name) {
   final rows = <List<Object>>[];
   for (final r in l) {
     bak += borc(r) - toD(r['alinan']);
-    rows.add([dshow(r['tarih']), r['makina'] ?? '', r['miktar'] ?? '', toD(r['ucret']), borc(r), toD(r['alinan']), bak]);
+    rows.add([dshow(r['tarih']), r['makina'] ?? '', r['miktar'] ?? '', toD(r['ucret']), kdvTutar(r), borc(r), toD(r['alinan']), bak]);
   }
   final s = S.cust[norm(name)];
-  return Rep('Ekstre - $name', ['Tarih', 'Makina', 'Miktar', 'Birim ücret', 'Borç', 'Alınan', 'Bakiye'], rows,
+  return Rep('Ekstre - $name', ['Tarih', 'Makina', 'Miktar', 'Birim ücret', 'KDV', 'Borç', 'Alınan', 'Bakiye'], rows,
       sub: 'Durum: ${durumAd[s?.durum ?? 'yok']} · Kalan: ${tl(s?.kalan ?? 0, 'TL')} · ${dshow(todayIso())}',
-      foot: ['TOPLAM', '', '', '', s?.borc ?? 0, s?.alinan ?? 0, s?.kalan ?? 0],
-      money: {3, 4, 5, 6});
+      foot: ['TOPLAM', '', '', '', l.fold<double>(0.0, (a, r) => a + kdvTutar(r)), s?.borc ?? 0, s?.alinan ?? 0, s?.kalan ?? 0],
+      money: {3, 4, 5, 6, 7});
 }
 
 // ============================ GRUPLAMA ALTYAPISI ============================
@@ -2669,11 +2683,12 @@ class OzetTab extends StatelessWidget {
         final kalanAll = sum(S.isler, borc) - sum(S.isler, (r) => toD(r['alinan']));
         final gider = sum(S.byMonth(S.giderler, m), (r) => toD(r['tutar']));
         final alim = S.alimTl(m), ode = S.mazotOde(m), borcMz = S.mazotBorcu;
-        final net = borcT - gider, kasa = alinan - gider;
+        final kdvT = sum(js, kdvTutar);
+        final net = borcT - kdvT - gider, kasa = alinan - gider;
         final ms = S.makinaStat(m).where((s) => s.active).toList();
         final borclu = (S.cust.values.where((s) => s.kalan > 0.5).toList()..sort((a, b) => b.kalan.compareTo(a.kalan))).take(5).toList();
         return Scaffold(
-          appBar: AppBar(title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [const Text('Özet ve Analiz'), Text('Sürüm 13 · 2.2.1+12 · ${Nat.ad}', style: const TextStyle(fontSize: 10.5, color: Colors.white70, fontWeight: FontWeight.w400))]), actions: [
+          appBar: AppBar(title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [const Text('Özet ve Analiz'), Text('Sürüm 14 · 2.3.0+13 · ${Nat.ad}', style: const TextStyle(fontSize: 10.5, color: Colors.white70, fontWeight: FontWeight.w400))]), actions: [
             const AyDrop(),
             PopupMenuButton<String>(
               onSelected: (v) => _menu(c, v),
@@ -2716,6 +2731,15 @@ class OzetTab extends StatelessWidget {
                 const Text('Alım tutarı gider sayılmaz. Parayı verince Gider\'e "mazot" kalemiyle (veya "mazot ödemesi: Evet" seçerek) işleyin, borçtan düşer.', style: TextStyle(fontSize: 11.5, color: grey)),
               ]),
             ),
+            if (kdvT > 0)
+              Box(
+                child: Row(children: [
+                  const Icon(Icons.percent, color: orange),
+                  const SizedBox(width: 10),
+                  const Expanded(child: Text('Hesaplanan KDV (iş tutarına dahil, net kârdan düşülür)', style: TextStyle(fontWeight: FontWeight.w600))),
+                  Text(tl(kdvT), style: const TextStyle(fontWeight: FontWeight.w800)),
+                ]),
+              ),
             Builder(
                 builder: (c) => Box(
                       color: const Color(0xFFEFF6FF),
@@ -3772,6 +3796,7 @@ class IsDetayPage extends StatelessWidget {
             Box(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text('${r['makina'] ?? ''} · ${r['miktar'] ?? ''} × ${f2(toD(r['ucret']))} ₺', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
+                if (r['kdv'] == '1') Text('KDV %${f2(toD(r['kdv_oran']))}: ${tl(kdvTutar(r))} · KDV hariç ${tl(borcNet(r))}', style: const TextStyle(fontSize: 12.5, color: orange, fontWeight: FontWeight.w600)),
                 const SizedBox(height: 2),
                 Text('${dshow(r['tarih'])}${(r['operator'] ?? '').isEmpty ? '' : ' · 👷 ${r['operator']}'}${isEk(r)}${(r['aciklama'] ?? '').isEmpty ? '' : '\n${r['aciklama']}'}', style: const TextStyle(color: grey)),
                 const SizedBox(height: 10),
@@ -3946,7 +3971,7 @@ String waEkstre(String name, {int maxRows = 25}) {
     b.writeln();
     b.writeln('*İş detayı${cut > 0 ? ' (son $maxRows iş)' : ''}:*');
     for (final r in jobs.skip(cut)) {
-      b.writeln('• ${dshow(r['tarih'])} ${r['makina'] ?? ''} ${r['miktar'] ?? ''} × ${f2(toD(r['ucret']))} = ${tl(borc(r))}${toD(r['alinan']) > 0 ? ' (ödenen ${tl(toD(r['alinan']))})' : ''}');
+      b.writeln('• ${dshow(r['tarih'])} ${r['makina'] ?? ''} ${r['miktar'] ?? ''} × ${f2(toD(r['ucret']))} = ${tl(borc(r))}${r['kdv'] == '1' ? ' (KDV %${f2(toD(r['kdv_oran']))} dahil)' : ''}${toD(r['alinan']) > 0 ? ' (ödenen ${tl(toD(r['alinan']))})' : ''}');
     }
   }
   if (pays.isNotEmpty) {
@@ -4876,7 +4901,7 @@ Widget _ban(IconData ic, Color col, String t, VoidCallback onTap) => Box(
     );
 
 Widget uyariBannerlari() => Builder(builder: (c) {
-      final cu = S.cekUyari, bu = S.belgeUyari, sg = S.sozGelen;
+      final cu = <R>[], bu = S.belgeUyari, sg = S.sozGelen;
       final ys = S.ayar['son_yedek'];
       return Column(children: [
         if (cu.isNotEmpty) _ban(Icons.request_page, orange, '${cu.length} çek/senedin vadesi yaklaştı veya geçti (${tl(sum(cu, (r) => toD(r['tutar'])))}).', () => goTab?.call(8)),
@@ -5174,22 +5199,31 @@ Future<void> teklifHazirla(BuildContext c) async {
         const Fld('ucret', 'Birim fiyat (₺ / saat veya sefer)', 'n'),
         const Fld('ek_ad', 'Ek kalem (örn. nakliye, mobilizasyon)'),
         const Fld('ek_tutar', 'Ek kalem tutarı (₺)', 'n'),
+        const Fld('kdv', 'KDV ekle (toplama eklenir)', 'b'),
+        const Fld('kdv_oran', 'KDV oranı (%)', 'n'),
         const Fld('gecerli', 'Teklif geçerlilik süresi (gün)', 'n'),
         const Fld('not', 'Notlar / şartlar', 'm'),
       ],
-      {'gecerli': '15', 'not': 'Fiyatlara KDV dahil değildir.'});
+      {'gecerli': '15', 'not': 'Teklif geçerlilik süresi içinde geçerlidir.'});
   if (r == null) return;
   final q = toD(r['miktar']), u = toD(r['ucret']), ek = toD(r['ek_tutar']);
-  final top = q * u + ek;
+  final ara = q * u + ek;
+  final kdv = r['kdv'] == '1' ? ara * toD(r['kdv_oran']) / 100 : 0.0;
+  final top = ara + kdv;
+  if (r['kdv'] == '1' && (r['kdv_oran'] ?? '').isNotEmpty) {
+    S.ayar['kdv_oran'] = r['kdv_oran']!;
+    S.commit();
+  }
   final no = 'TKL-${todayIso().replaceAll('-', '')}-${nowHm().replaceAll(':', '')}';
   final gec = DateTime.now().add(Duration(days: toD(r['gecerli']).round()));
   final rows = <List<Object>>[
     [(r['makina'] ?? '').isEmpty ? 'Hizmet' : r['makina']!, f2(q), u, q * u],
     if ((r['ek_ad'] ?? '').isNotEmpty || ek > 0) [(r['ek_ad'] ?? '').isEmpty ? 'Ek kalem' : r['ek_ad']!, '1', ek, ek],
+    if (kdv > 0) ['KDV %${f2(toD(r['kdv_oran']))}', '', '', kdv],
   ];
   final rep = Rep('FİYAT TEKLİFİ', ['Kalem', 'Miktar', 'Birim fiyat', 'Tutar'], rows,
       sub: 'Sayın ${(r['musteri'] ?? '').isEmpty ? 'Yetkili' : r['musteri']} · Teklif No: $no · Tarih: ${dshow(todayIso())} · Geçerlilik: ${dshow(dstr(gec))}',
-      foot: ['TOPLAM', '', '', top],
+      foot: [kdv > 0 ? 'GENEL TOPLAM (KDV dahil)' : 'TOPLAM', '', '', top],
       money: {2, 3},
       extra: [if ((r['not'] ?? '').isNotEmpty) Rep('Notlar', ['Notlar / şartlar'], [[r['not']!]], sub: 'Teklif şartları')]);
   try {
@@ -5220,7 +5254,6 @@ Rep repAylik(int m) {
       ],
     ['Müşterilerde kalan (genel)', S.cust.values.fold<double>(0.0, (a, s) => a + s.kalan), '', ''],
     ['Mazot borcu (bilgi)', S.mazotBorcu, '', ''],
-    ['Bekleyen çek / senet', sum(S.cek.where((r) => (r['durum'] ?? 'bekliyor') == 'bekliyor'), (r) => toD(r['tutar'])), '', ''],
     ['${S.alacakGun} günü geçen alacak', S.gecAlacak.fold<double>(0.0, (a, s) => a + s.kalan), '', ''],
   ];
   return Rep('Aylık Yönetim Özeti', ['Gösterge', aylar[m], m > 1 ? aylar[m - 1] : 'Önceki', 'Değişim'], rows,
@@ -5254,7 +5287,7 @@ Future<void> bildirimleriPlanla() async {
     if (t != null) raw.add([t, ti, bo]);
   }
 
-  for (final r in S.cek.where((r) => (r['durum'] ?? 'bekliyor') == 'bekliyor')) {
+  for (final r in <R>[]) {
     final b = '${r['musteri'] ?? ''} · ${tl(toD(r['tutar']))}';
     final tur = r['tur'] == 'senet' ? 'senet' : 'çek';
     ekle(gun(r['vade'], back: 1), 'Yarın $tur vadesi', b);
